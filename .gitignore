@@ -1,0 +1,4 @@
+.secrets/
+*.tgz
+kubeconfig*
+dynamo/values.yaml

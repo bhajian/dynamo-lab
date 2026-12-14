@@ -1,0 +1,11 @@
+# NVIDIA GPU Operator values for k3s.
+# k3s runs its own containerd with a non-standard socket and config path, so the
+# container toolkit must be pointed at them; otherwise GPUs never become schedulable.
+toolkit:
+  env:
+    - name: CONTAINERD_SOCKET
+      value: /run/k3s/containerd/containerd.sock
+    - name: RUNTIME_CONFIG_SOURCE
+      value: "file=/var/lib/rancher/k3s/agent/etc/containerd/config.toml"
+    - name: RUNTIME_DROP_IN_CONFIG
+      value: /var/lib/rancher/k3s/agent/etc/containerd/config.toml.d/99-nvidia.toml
