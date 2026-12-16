@@ -1,0 +1,89 @@
+# Persistent model cache on a node-local disk, shared by every model this lab serves.
+# Applied by dynamo/serve.sh and lab.sh before a deployment (lib/common.sh: ensure_model_cache).
+#
+#   Job                    model-cache-init      creates __MODEL_CACHE_DIR__ on node __MODEL_CACHE_NODE__ (writable by the
+#                                                runtime image's uid 1000; fsGroup does not apply to local volumes)
+#   StorageClass           dynamo-lab-local      no provisioner: volumes are the static PV below
+#   PersistentVolume       __MODEL_CACHE_PV__    "local" volume = that directory; reclaim policy Retain, so the
+#                                                weights survive pod restarts, redeploys and even PVC deletion
+#   PersistentVolumeClaim  __MODEL_CACHE_PVC__   what pods mount (as the Hugging Face cache, HF_HOME)
+#
+# Pods that mount it are scheduled onto __MODEL_CACHE_NODE__ (the PV's node affinity). On a multi-node cluster
+# use shared (RWX) storage or Model Express instead; see the README.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: model-cache-init
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/hostname: __MODEL_CACHE_NODE__
+      containers:
+      - name: init
+        image: __RUNTIME_IMAGE__              # already on GPU nodes; avoids pulling another image
+        command: [sh, -c, "mkdir -p /host-cache && chmod 0777 /host-cache && df -h /host-cache"]
+        securityContext:
+          runAsUser: 0
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+        volumeMounts:
+        - name: host-cache
+          mountPath: /host-cache
+      volumes:
+      - name: host-cache
+        hostPath:
+          path: __MODEL_CACHE_DIR__
+          type: DirectoryOrCreate
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: dynamo-lab-local
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: __MODEL_CACHE_PV__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+spec:
+  capacity:
+    storage: __MODEL_CACHE_CAPACITY__        # informational: a local volume can use the whole disk
+  accessModes: [ReadWriteOnce]               # RWO = one node; any number of pods on that node can mount it
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: dynamo-lab-local
+  volumeMode: Filesystem
+  local:
+    path: __MODEL_CACHE_DIR__
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values: [__MODEL_CACHE_NODE__]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: __MODEL_CACHE_PVC__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: dynamo-lab-local
+  volumeName: __MODEL_CACHE_PV__
+  resources:
+    requests:
+      storage: __MODEL_CACHE_CAPACITY__

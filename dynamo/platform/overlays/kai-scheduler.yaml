@@ -1,0 +1,11 @@
+# KAI scheduler (bundled subchart): GPU-aware placement, queues and gang scheduling. Installed by default.
+# The chart's post-install hook creates the KAI queues "dynamo-default" and "dynamo" (scheduling.run.ai/v2).
+# Dynamo applies KAI automatically to Grove-managed DGDs; serve.sh can opt plain DGDs in (SERVE_SCHEDULER=kai-scheduler).
+global:
+  kai-scheduler:
+    install: true
+kai-scheduler:
+  scheduler:
+    args:
+      # Required by the platform chart whenever Grove is installed too (stale PodGroup eviction off).
+      default-staleness-grace-period: "-1s"

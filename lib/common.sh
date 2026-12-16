@@ -54,3 +54,27 @@ ensure_hf_secret() {
   kubectl create secret generic hf-token-secret -n "$DYNAMO_NAMESPACE" \
     --from-literal=HF_TOKEN="$HF_TOKEN" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 }
+
+# ensure_model_cache: create the node-local, persistent model cache (PV + PVC "$MODEL_CACHE_PVC") once.
+# Pods mount the PVC as their Hugging Face cache; see dynamo/manifests/model-cache.yaml.
+ensure_model_cache() {
+  if kubectl get pvc "$MODEL_CACHE_PVC" -n "$DYNAMO_NAMESPACE" >/dev/null 2>&1; then
+    MODEL_CACHE_NODE="$(kubectl get pv "$(kubectl get pvc "$MODEL_CACHE_PVC" -n "$DYNAMO_NAMESPACE" -o jsonpath='{.spec.volumeName}')" \
+      -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}' 2>/dev/null || true)"
+    export MODEL_CACHE_NODE
+    return 0
+  fi
+  if [[ -z "$MODEL_CACHE_NODE" ]]; then
+    MODEL_CACHE_NODE="$(kubectl get nodes -l "$GPU_NODE_LABEL=true" -o jsonpath='{.items[0].metadata.name}')"
+    [[ -n "$MODEL_CACHE_NODE" ]] || die "No GPU node (label $GPU_NODE_LABEL=true) yet. Join one, or set MODEL_CACHE_NODE."
+  fi
+  export MODEL_CACHE_NODE MODEL_CACHE_PV="model-cache-$MODEL_CACHE_NODE"
+  log "Creating the persistent model cache: $MODEL_CACHE_DIR on node $MODEL_CACHE_NODE (pvc/$MODEL_CACHE_PVC)"
+  kubectl create namespace "$DYNAMO_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  render_checked "$ROOT/dynamo/manifests/model-cache.yaml" | kubectl apply -n "$DYNAMO_NAMESPACE" -f -
+  log "Waiting for job/model-cache-init (the first run also pulls $RUNTIME_IMAGE onto the node)"
+  kubectl wait --for=condition=complete job/model-cache-init -n "$DYNAMO_NAMESPACE" --timeout=45m \
+    || die "model-cache-init did not finish: kubectl logs -n $DYNAMO_NAMESPACE job/model-cache-init"
+  kubectl logs -n "$DYNAMO_NAMESPACE" job/model-cache-init 2>/dev/null | tail -2 || true
+  ok "Model cache ready: $MODEL_CACHE_DIR on $MODEL_CACHE_NODE"
+}

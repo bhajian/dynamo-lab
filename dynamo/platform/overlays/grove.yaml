@@ -1,0 +1,6 @@
+# Grove: multinode gang scheduling (PodCliqueSets) and topology-aware placement. Pairs with kai-scheduler.
+# Once installed, every NEW DynamoGraphDeployment runs as a Grove PodCliqueSet whose pods KAI places;
+# existing DGDs keep their provider until recreated. Opt a DGD out with annotation nvidia.com/enable-grove: "false".
+global:
+  grove:
+    install: true

@@ -18,6 +18,11 @@ Template language (deliberately tiny, so manifests stay plain YAML you can read)
   #@endif
 
   FLAG may also be NAME=value or NAME!=value (string comparison), e.g.  #@if NIXL_PROFILE=ib
+  and  #@if NAME!=  means "NAME is set and not empty".
+
+  #@include PATH        insert another template here (PATH is relative to the including file),
+                        with every line indented by the directive's own indentation. Includes
+                        may contain any directive, including further includes.
 
   - __NAME__   #@split  a list-item line with exactly one placeholder: NAME is split like a shell
                         command line (quotes respected) and the line is repeated once per word, each
@@ -36,6 +41,7 @@ import sys
 
 PLACEHOLDER = re.compile(r"__([A-Z][A-Z0-9_]*)__")
 DIRECTIVE = re.compile(r"^\s*#@(if|else|endif)\b\s*(.*?)\s*$")
+INCLUDE = re.compile(r"^(\s*)#@include\s+(\S+)\s*$")
 TRAILING_IF = re.compile(r"\s+#@if\s+(\S+)\s*$")
 TRAILING_SPLIT = re.compile(r"\s+#@split\s*$")
 TRUE = {"true", "1", "yes", "on"}
@@ -58,8 +64,10 @@ def truthy(cond: str, path: str, lineno: int) -> bool:
     return res != neg
 
 
-def conditions(path: str, lines):
-    """Apply #@if blocks and trailing #@if markers; yield the kept lines."""
+def conditions(path: str, lines, indent: str = "", depth: int = 0):
+    """Apply #@if blocks, trailing #@if markers and #@include; yield (path, lineno, line)."""
+    if depth > 10:
+        sys.exit(f"{path}: #@include nested too deep (a loop?)")
     stack = []  # each entry: [parent_active, this_branch_active, seen_else]
     active = True
     for n, line in enumerate(lines, 1):
@@ -85,12 +93,24 @@ def conditions(path: str, lines):
             continue
         if not active:
             continue
+        inc = INCLUDE.match(line)
+        if inc:
+            target = os.path.normpath(os.path.join(os.path.dirname(path), inc.group(2)))
+            try:
+                with open(target, encoding="utf-8") as f:
+                    sub_lines = f.readlines()
+            except OSError as e:
+                sys.exit(f"{path}:{n}: #@include {inc.group(2)}: {e.strerror}")
+            yield from conditions(target, sub_lines, indent + inc.group(1), depth + 1)
+            continue
         t = TRAILING_IF.search(line)
         if t:
             if not truthy(t.group(1), path, n):
                 continue
             line = line[: t.start()] + "\n"
-        yield n, line
+        if not line.endswith("\n"):
+            line += "\n"
+        yield path, n, (indent + line if line.strip() else line)
     if stack:
         sys.exit(f"{path}: {len(stack)} '#@if' block(s) not closed with '#@endif'")
 
@@ -103,8 +123,20 @@ def main(argv):
 
     if list_vars:
         names = set()
-        for p in paths:
+
+        def with_includes(p, seen):
+            if p in seen:
+                return ""
+            seen.add(p)
             text = open(p, encoding="utf-8").read()
+            for line in text.splitlines():
+                inc = INCLUDE.match(line)
+                if inc:
+                    text += "\n" + with_includes(os.path.normpath(os.path.join(os.path.dirname(p), inc.group(2))), seen)
+            return text
+
+        for p in paths:
+            text = with_includes(p, set())
             code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#") or l.lstrip().startswith("#@"))
             names.update(PLACEHOLDER.findall(code))
             names.update(re.findall(r"#@if\s+!?([A-Z][A-Z0-9_]*)", text))
@@ -116,7 +148,7 @@ def main(argv):
         with open(p, encoding="utf-8") as f:
             lines = f.readlines()
         doc = []
-        for n, line in conditions(p, lines):
+        for src, n, line in conditions(p, lines):
             if line.lstrip().startswith("#"):  # comments may mention __PLACEHOLDERS__ as docs
                 doc.append(line)
                 continue
@@ -125,9 +157,9 @@ def main(argv):
                 line = line[: sp.start()]
                 names = PLACEHOLDER.findall(line)
                 if len(names) != 1:
-                    sys.exit(f"{p}:{n}: '#@split' needs exactly one placeholder on the line")
+                    sys.exit(f"{src}:{n}: '#@split' needs exactly one placeholder on the line")
                 if names[0] not in os.environ:
-                    missing.setdefault(names[0], f"{os.path.relpath(p)}:{n}")
+                    missing.setdefault(names[0], f"{os.path.relpath(src)}:{n}")
                     continue
                 for word in shlex.split(os.environ[names[0]]):
                     doc.append(line.replace(f"__{names[0]}__", json.dumps(word)) + "\n")
@@ -136,7 +168,7 @@ def main(argv):
             def sub(m):
                 name = m.group(1)
                 if name not in os.environ:
-                    missing.setdefault(name, f"{os.path.relpath(p)}:{n}")
+                    missing.setdefault(name, f"{os.path.relpath(src)}:{n}")
                     return m.group(0)
                 return os.environ[name]
             doc.append(PLACEHOLDER.sub(sub, line))
