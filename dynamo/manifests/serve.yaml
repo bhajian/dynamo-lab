@@ -1,0 +1,139 @@
+# Serve one model with Dynamo + vLLM and expose it outside the cluster on a NodePort.
+# Rendered by dynamo/serve.sh from a model profile in dynamo/models/<profile>.env (see lib/render.py).
+#
+#   DynamoGraphDeployment  __SERVE_NAME__               1 frontend + __SERVE_REPLICAS__ vLLM worker(s)
+#   Service (NodePort)     __SERVE_NAME__-nodeport      http://<any-node-ip>:__SERVE_NODE_PORT__/v1/...
+#
+# Weights and compiled kernels live in the shared, persistent model cache (pvc/__MODEL_CACHE_PVC__ = a node-local
+# directory, dynamo/manifests/model-cache.yaml): the first start downloads and compiles, later starts reuse both.
+# Worker settings follow Dynamo's recipe for the model where one exists
+# (recipes/nemotron-3.5-lightning/vllm/agg-h200-mtp in ai-dynamo/dynamo).
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: __SERVE_NAME__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/serve: __SERVE_NAME__
+spec:
+  backendFramework: vllm
+  components:
+  - name: Frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      metadata:
+        labels:
+          dynamo-lab/frontend: __SERVE_NAME__     # selected by the NodePort Service below
+          kai.scheduler/queue: __KAI_QUEUE__       #@if SERVE_SCHEDULER=kai-scheduler
+      spec:
+        schedulerName: kai-scheduler               #@if SERVE_SCHEDULER=kai-scheduler
+        nodeSelector:
+          __GPU_NODE_LABEL__: "true"
+        containers:
+        - name: main
+          image: __SERVE_IMAGE__
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          env:
+          - name: DYN_ROUTER_MODE
+            value: __SERVE_ROUTER_MODE__
+          - name: HF_HOME                    # tokenizer/config come from the shared cache too
+            value: /model-cache
+          volumeMounts:
+          - name: model-cache
+            mountPath: /model-cache
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: __MODEL_CACHE_PVC__
+  - name: worker
+    type: worker
+    replicas: __SERVE_REPLICAS__
+    sharedMemorySize: __SERVE_SHM__
+    podTemplate:
+      metadata:
+        labels:
+          kai.scheduler/queue: __KAI_QUEUE__       #@if SERVE_SCHEDULER=kai-scheduler
+      spec:
+        schedulerName: kai-scheduler               #@if SERVE_SCHEDULER=kai-scheduler
+        nodeSelector:
+          __GPU_NODE_LABEL__: "true"
+        containers:
+        - name: main
+          image: __SERVE_IMAGE__
+          command: [python3, -m, dynamo.vllm]
+          args:
+          - --model
+          - __SERVE_MODEL__
+          - --tensor-parallel-size
+          - "__SERVE_GPUS__"
+          - --max-model-len
+          - "__SERVE_MAX_MODEL_LEN__"
+          - --gpu-memory-utilization
+          - "__SERVE_GPU_MEM_UTIL__"
+          - --speculative-config                 #@if SERVE_SPEC_CONFIG!=
+          - '__SERVE_SPEC_CONFIG__'              #@if SERVE_SPEC_CONFIG!=
+          - --dyn-tool-call-parser               #@if SERVE_TOOL_PARSER!=
+          - __SERVE_TOOL_PARSER__                #@if SERVE_TOOL_PARSER!=
+          - --dyn-reasoning-parser               #@if SERVE_REASONING_PARSER!=
+          - __SERVE_REASONING_PARSER__           #@if SERVE_REASONING_PARSER!=
+          - __SERVE_VLLM_ARGS__    #@split
+          - __VLLM_EXTRA_ARGS__    #@split
+          workingDir: /workspace/examples/backends/vllm
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          env:
+          - name: HF_HOME                    # model download lands on the persistent node-local cache
+            value: /model-cache
+          - name: HF_MODULES_CACHE
+            value: /tmp/hf_modules
+          # Compiled artifacts on the persistent cache too, so a restarted worker skips most of its warm-up:
+          - name: VLLM_CACHE_ROOT            # torch.compile / AOT graphs, FlashInfer autotune results
+            value: /model-cache/compile/vllm
+          - name: TRITON_CACHE_DIR           # Triton kernels (fused MoE, Mamba SSD, ...)
+            value: /model-cache/compile/triton
+          - name: FLASHINFER_WORKSPACE_BASE  # FlashInfer JIT-built kernels
+            value: /model-cache/compile/flashinfer
+          - name: PYTHONHASHSEED             # stable block hashes (prefix caching / KV routing)
+            value: "0"
+          - name: NCCL_IB_DISABLE            # single-node serving; set to 0 for multi-node TP over IB
+            value: "1"
+          resources:
+            requests:
+              memory: __SERVE_MEMORY__
+              ephemeral-storage: __WORKER_EPHEMERAL_STORAGE__
+            limits:
+              nvidia.com/gpu: "__SERVE_GPUS__"
+          securityContext:                   # as in Dynamo's recipe: pinned host memory for CUDA
+            capabilities:
+              add: [IPC_LOCK, SYS_RESOURCE]
+          volumeMounts:
+          - name: model-cache
+            mountPath: /model-cache
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: __MODEL_CACHE_PVC__
+---
+# Reachable from inside the VM (http://localhost:__SERVE_NODE_PORT__) and from outside
+# (http://<node-ip>:__SERVE_NODE_PORT__) once the port is open in the VM's firewall / security group.
+apiVersion: v1
+kind: Service
+metadata:
+  name: __SERVE_NAME__-nodeport
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/serve: __SERVE_NAME__
+spec:
+  type: NodePort
+  selector:
+    dynamo-lab/frontend: __SERVE_NAME__
+  ports:
+  - name: http
+    protocol: TCP
+    port: 8000
+    targetPort: 8000
+    nodePort: __SERVE_NODE_PORT__

@@ -1,0 +1,29 @@
+# Delete one model from the persistent model cache (used by: ./dynamo/serve.sh purge <profile>).
+# Hugging Face stores each model under hub/models--<org>--<name>; only that directory is removed.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: model-cache-purge-__PURGE_ID__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/hostname: __MODEL_CACHE_NODE__
+      containers:
+      - name: purge
+        image: __RUNTIME_IMAGE__
+        command: [sh, -c, 'du -sh "/model-cache/hub/$0" 2>/dev/null; rm -rf "/model-cache/hub/$0" && echo "removed $0"', "__PURGE_DIR__"]
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+        volumeMounts:
+        - name: model-cache
+          mountPath: /model-cache
+      volumes:
+      - name: model-cache
+        persistentVolumeClaim:
+          claimName: __MODEL_CACHE_PVC__
