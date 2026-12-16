@@ -1,0 +1,11 @@
+# Grove (multinode gang scheduling via PodCliqueSets) + KAI scheduler, bundled subcharts.
+# Needed for multinode workers and topology-aware placement; harmless on one node.
+global:
+  grove:
+    install: true
+  kai-scheduler:
+    install: true
+kai-scheduler:
+  scheduler:
+    args:
+      default-staleness-grace-period: "-1s"

@@ -1,0 +1,8 @@
+# Helm values for the dynamo-platform chart, always applied by dynamo/install-platform.sh.
+# Overlays in overlays/*.yaml are layered on top, in the order they are enabled:
+#   ./lab.sh platform enable <overlay>   (features enable the overlays they need automatically)
+# Placeholders (__NAME__) are filled from config.env; see lib/render.py for the syntax.
+dynamo-operator:
+  dynamo:
+    metrics:
+      prometheusEndpoint: "__DYNAMO_PROMETHEUS_ENDPOINT__"

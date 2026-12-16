@@ -1,0 +1,7 @@
+# Use when the bundled etcd pod fails with "Original containers have been substituted for unrecognized ones".
+etcd:
+  image:
+    repository: bitnamilegacy/etcd
+  global:
+    security:
+      allowInsecureImages: true
