@@ -1,6 +1,6 @@
 # Aggregated vLLM serving (1 frontend + 1 GPU worker), based on
 # examples/backends/vllm/deploy/agg.yaml from ai-dynamo/dynamo.
-# __DYNAMO_VERSION__, __MODEL_NAME__ and __DGD_NAME__ are filled in by dynamo/deploy-model.sh.
+# __DYNAMO_VERSION__, __MODEL_NAME__ and __DGD_NAME__ are filled in by dynamo/deploy-model.sh (lib/render.py).
 # Both pods are pinned to GPU nodes so nothing lands on the arm64 CPU-only control plane.
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment

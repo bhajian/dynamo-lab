@@ -1,0 +1,4 @@
+# Tools for working on this repo (installed into .venv by ./setup-venv.sh).
+pyyaml>=6.0         # lib/render.py validates every rendered manifest with it
+yamllint>=1.35      # lint the templates: .venv/bin/yamllint -d relaxed features dynamo
+shellcheck-py>=0.10 # shellcheck binary: .venv/bin/shellcheck -x lab.sh features/*/*.sh

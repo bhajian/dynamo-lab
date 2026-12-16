@@ -1,9 +1,18 @@
 # Shared helpers. Source after setting ROOT.
 set -euo pipefail
+# Every config value is exported (set -a) so the manifest renderer (lib/render.py) can read it.
+set -a
 # shellcheck source=../config.env
 source "$ROOT/config.env"
+set +a
 
 export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
+
+# Python for the helpers: the repo's .venv (./setup-venv.sh) when present, else the system python3.
+PY="python3"
+if [[ -x "$ROOT/.venv/bin/python" ]] && "$ROOT/.venv/bin/python" -c 'import yaml' 2>/dev/null; then
+  PY="$ROOT/.venv/bin/python"
+fi
 
 log()  { printf '\033[1;34m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*"; }
 ok()   { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
@@ -24,4 +33,24 @@ ensure_helm() {
 require_cluster() {
   need kubectl "Run k3s/install-server.sh first."
   kubectl get nodes >/dev/null 2>&1 || die "Cannot reach the cluster with KUBECONFIG=$KUBECONFIG"
+}
+
+# render TEMPLATE... : fill __PLACEHOLDERS__ and #@if blocks from the environment (see lib/render.py).
+render() { "$PY" -I "$ROOT/lib/render.py" "$@"; }
+
+# render_checked TEMPLATE... : render, then make sure the result parses as YAML before anything is applied.
+render_checked() {
+  local out
+  out="$(render "$@")" || die "Template rendering failed: $*"
+  if "$PY" -I -c 'import yaml' 2>/dev/null; then
+    printf '%s\n' "$out" | "$PY" -I -c 'import sys, yaml; list(yaml.safe_load_all(sys.stdin))' \
+      || die "Rendered YAML does not parse: $*"
+  fi
+  printf '%s\n' "$out"
+}
+
+ensure_hf_secret() {
+  kubectl create namespace "$DYNAMO_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl create secret generic hf-token-secret -n "$DYNAMO_NAMESPACE" \
+    --from-literal=HF_TOKEN="$HF_TOKEN" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 }
