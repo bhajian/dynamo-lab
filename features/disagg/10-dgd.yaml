@@ -1,0 +1,101 @@
+# Prefill/decode disaggregation: 1 frontend + __PREFILL_REPLICAS__ prefill + __DECODE_REPLICAS__ decode vLLM workers.
+# The frontend sends each request to a prefill worker first (it computes the prompt's KV cache and returns one
+# token plus where its KV blocks live), then to a decode worker, which READs those blocks over NIXL
+# (vLLM NixlConnector: prefill = kv_producer, decode = kv_consumer) and generates the rest of the answer.
+# The transport comes from the NIXL profile (ConfigMap nixl-transport, ./lab.sh nixl tcp|ib|auto); the KV buffer
+# device follows it (__NIXL_KV_BUFFER_DEVICE__: cpu for tcp, cuda for ib/auto).
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: __FEATURE_DGD__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+spec:
+  backendFramework: vllm
+  components:
+  #@include ../_shared/frontend.yaml
+  - name: prefill
+    type: prefill
+    replicas: __PREFILL_REPLICAS__
+    sharedMemorySize: __WORKER_SHM__
+    podTemplate:
+      #@include ../_shared/pod-meta.yaml
+      spec:
+        #@include ../_shared/placement.yaml
+        containers:
+        - name: main
+          image: __RUNTIME_IMAGE__
+          command: [python3, -m, dynamo.vllm]
+          args:
+          - --model
+          - __MODEL_NAME__
+          - --disaggregation-mode               # registers as component "prefill"; the operator does not add it
+          - prefill
+          - --kv-transfer-config
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"__NIXL_KV_BUFFER_DEVICE__","kv_connector_extra_config":{"kv_lease_duration":__NIXL_KV_LEASE_S__}}'
+          - --max-model-len
+          - "__MAX_MODEL_LEN__"
+          - --gpu-memory-utilization
+          - "__WORKER_GPU_MEM_UTIL__"
+          - --kv-cache-memory-bytes             #@if KV_CACHE_MEMORY_BYTES!=
+          - "__KV_CACHE_MEMORY_BYTES__"         #@if KV_CACHE_MEMORY_BYTES!=
+          - --block-size
+          - "__KV_BLOCK_SIZE__"
+          - --enable-prefix-caching
+          - --kv-events-config                  #@if ROUTER_MODE=kv
+          - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}' #@if ROUTER_MODE=kv
+          - __VLLM_EXTRA_ARGS__ #@split
+          #@include ../_shared/worker-env.yaml
+          - name: VLLM_NIXL_SIDE_CHANNEL_HOST   # NIXL handshake address: the pod IP (as the operator sets for multinode)
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          #@if NIXL_DEBUG
+          - name: UCX_PROTO_INFO                # UCX logs the protocol/transport chosen for each new connection
+            value: "y"
+          #@endif
+          #@include ../_shared/worker-resources.yaml
+        #@include ../_shared/pod-volumes.yaml
+  - name: decode
+    type: decode
+    replicas: __DECODE_REPLICAS__
+    sharedMemorySize: __WORKER_SHM__
+    podTemplate:
+      #@include ../_shared/pod-meta.yaml
+      spec:
+        #@include ../_shared/placement.yaml
+        containers:
+        - name: main
+          image: __RUNTIME_IMAGE__
+          command: [python3, -m, dynamo.vllm]
+          args:
+          - --model
+          - __MODEL_NAME__
+          - --disaggregation-mode               # registers as a decode worker that needs a prefill worker
+          - decode
+          - --kv-transfer-config
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"__NIXL_KV_BUFFER_DEVICE__","kv_connector_extra_config":{"kv_lease_duration":__NIXL_KV_LEASE_S__}}'
+          - --max-model-len
+          - "__MAX_MODEL_LEN__"
+          - --gpu-memory-utilization
+          - "__WORKER_GPU_MEM_UTIL__"
+          - --kv-cache-memory-bytes             #@if KV_CACHE_MEMORY_BYTES!=
+          - "__KV_CACHE_MEMORY_BYTES__"         #@if KV_CACHE_MEMORY_BYTES!=
+          - --block-size
+          - "__KV_BLOCK_SIZE__"
+          - --enable-prefix-caching
+          - __VLLM_EXTRA_ARGS__ #@split
+          #@include ../_shared/worker-env.yaml
+          - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          #@if NIXL_DEBUG
+          - name: UCX_PROTO_INFO
+            value: "y"
+          #@endif
+          #@include ../_shared/worker-resources.yaml
+        #@include ../_shared/pod-volumes.yaml
+---
+#@include ../_shared/nodeport.yaml

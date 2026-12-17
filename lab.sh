@@ -9,20 +9,29 @@
 #   ./lab.sh scale   <feature> <replicas>  re-render with the feature's SCALE_VAR=<replicas> and apply
 #   ./lab.sh down    <feature>             delete what `up` applied (platform overlays stay; see below)
 #   ./lab.sh status  [feature]             DGDs, pods, and the feature's status hook
-#   ./lab.sh nixl    [profile]             show or switch the NIXL transport profile (auto|tcp|nvlink|ib)
+#   ./lab.sh nixl    [profile]             show or switch the NIXL transport profile (tcp|ib|auto)
 #   ./lab.sh platform list|enable|disable [overlay]   manage dynamo-platform Helm overlays
 #
 # Any variable can be overridden per run:  WORKER_REPLICAS=4 NIXL_PROFILE=tcp ./lab.sh up disagg
 #
 # A feature is a directory features/<name>/ containing:
-#   feature.env        defaults (":=" assignments) plus FEATURE_DESC, and optionally
+#   feature.env        defaults (plain KEY=value; they beat config.env, the caller's env beats them)
+#                      plus FEATURE_DESC, and optionally
 #                      FEATURE_OVERLAYS (platform overlays it needs), FEATURE_DGD (DGD to wait for),
-#                      SCALE_VAR (variable `scale` sets), FEATURE_WAIT_TIMEOUT
+#                      SCALE_VAR (variable `scale` sets), FEATURE_WAIT_TIMEOUT, FEATURE_GPUS (total
+#                      nvidia.com/gpu requested, as an arithmetic expression such as 'WORKER_REPLICAS*WORKER_GPUS')
 #   NN-*.yaml          templates, rendered (lib/render.py) and applied in file-name order
 #   *.values.yaml      Helm values templates, used by hooks; never applied directly
 #   hooks.sh           optional bash functions: pre_up post_up pre_down post_down status_hook
 #   test.sh            optional test/demo, run with the feature's environment exported
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+
+# Remember the caller's environment before config.env loads, so that per-run overrides
+# (WORKER_REPLICAS=4 ./lab.sh up ...) beat feature.env, which in turn beats config.env.
+declare -A _CALLER_ENV=()
+while IFS= read -r -d '' _kv; do _CALLER_ENV["${_kv%%=*}"]="${_kv#*=}"; done < <(env -0)
+unset _kv
+
 source "$ROOT/lib/common.sh"
 
 FEATURES_DIR="$ROOT/features"
@@ -40,12 +49,18 @@ feature_dir() {
 # Load a feature's environment: config.env (already loaded) < feature.env < caller's environment.
 load_feature() {
   FDIR="$(feature_dir "$1")"; FEATURE="$1"
-  FEATURE_DESC="" FEATURE_OVERLAYS="" FEATURE_DGD="" SCALE_VAR="" FEATURE_WAIT_TIMEOUT=""
+  FEATURE_DESC="" FEATURE_OVERLAYS="" FEATURE_DGD="" SCALE_VAR="" FEATURE_WAIT_TIMEOUT="" FEATURE_GPUS=0
+  ROUTER_MODE=round-robin
   set -a
   # shellcheck disable=SC1091
   source "$FDIR/feature.env"
   : "${FEATURE_WAIT_TIMEOUT:=30m}"
   set +a
+  # The caller's values win over feature.env (and config.env).
+  local k
+  for k in "${!_CALLER_ENV[@]}"; do
+    [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] && export "$k=${_CALLER_ENV[$k]}"
+  done
   export FEATURE FDIR ROOT
   # shellcheck disable=SC1091
   [[ -f "$FDIR/hooks.sh" ]] && source "$FDIR/hooks.sh"
@@ -80,6 +95,19 @@ ensure_overlays() {
   if (( changed )); then
     log "Enabling platform overlays: $*"
     "$ROOT/dynamo/install-platform.sh"
+  fi
+}
+
+# Warn early when the feature asks for more nvidia.com/gpu than the cluster has (e.g. 2 workers on 1 GPU).
+check_gpus() {
+  local need have
+  need=$(( FEATURE_GPUS ))
+  (( need > 0 )) || return 0
+  have=$(kubectl get nodes -o jsonpath='{range .items[*]}{.status.allocatable.nvidia\.com/gpu}{"\n"}{end}' | awk '{s+=$1} END {print s+0}')
+  if (( have < need )); then
+    warn "$FEATURE requests $need nvidia.com/gpu but the cluster has $have allocatable; some pods would stay Pending."
+    warn "On a single-GPU node, share the GPU first:  ./gpu-operator/time-slicing.sh on $need"
+    [[ "${LAB_FORCE:-false}" == true ]] || die "Not enough GPUs (set LAB_FORCE=true to apply anyway)."
   fi
 }
 
@@ -123,14 +151,17 @@ cmd_up() {
   log "Feature: $FEATURE - $FEATURE_DESC"
   # shellcheck disable=SC2086
   [[ -n "$FEATURE_OVERLAYS" ]] && ensure_overlays $FEATURE_OVERLAYS
+  check_gpus
   ensure_hf_secret
+  ensure_model_cache
+  [[ "${MODEL_PREFETCH:-true}" == true && -n "${MODEL_NAME:-}" ]] && ensure_model_prefetched "$MODEL_NAME"
   apply_nixl_profile
   run_hook pre_up
   apply_templates
   [[ -n "$FEATURE_DGD" ]] && wait_dgd "$FEATURE_DGD" "$FEATURE_WAIT_TIMEOUT"
   run_hook post_up
   kubectl get pods -n "$DYNAMO_NAMESPACE" -o wide
-  ok "$FEATURE is up. Next: ./lab.sh test $FEATURE"
+  ok "$FEATURE is up: http://localhost:$LAB_NODE_PORT/v1/models (and http://<node-ip>:$LAB_NODE_PORT). Next: ./lab.sh test $FEATURE"
 }
 
 cmd_test() {
@@ -179,7 +210,8 @@ cmd_nixl() {
   require_cluster
   NIXL_PROFILE="$1"; nixl_profile_file >/dev/null
   RDMA_ENABLED="$([[ "$NIXL_PROFILE" == ib ]] && echo true || echo false)"
-  export NIXL_PROFILE RDMA_ENABLED
+  NIXL_KV_BUFFER_DEVICE="$([[ "$NIXL_PROFILE" == tcp ]] && echo cpu || echo cuda)"
+  export NIXL_PROFILE RDMA_ENABLED NIXL_KV_BUFFER_DEVICE
   apply_nixl_profile
   mkdir -p "$STATE_DIR"; echo "$NIXL_PROFILE" > "$STATE_DIR/nixl-profile"
   ok "NIXL profile '$NIXL_PROFILE' saved; later ./lab.sh runs use it unless NIXL_PROFILE is set."

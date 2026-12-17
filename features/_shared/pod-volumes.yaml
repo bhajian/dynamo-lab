@@ -1,0 +1,4 @@
+volumes:
+- name: model-cache                      # node-local persistent Hugging Face cache (dynamo/manifests/model-cache.yaml)
+  persistentVolumeClaim:
+    claimName: __MODEL_CACHE_PVC__

@@ -1,0 +1,18 @@
+# The feature's frontend, reachable at http://localhost:__LAB_NODE_PORT__ on the node and
+# http://<node-ip>:__LAB_NODE_PORT__ from outside (lib/labtest.sh uses it too).
+apiVersion: v1
+kind: Service
+metadata:
+  name: __FEATURE_DGD__-nodeport
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+spec:
+  type: NodePort
+  selector:
+    dynamo-lab/frontend: __FEATURE_DGD__
+  ports:
+  - name: http
+    port: 8000
+    targetPort: 8000
+    nodePort: __LAB_NODE_PORT__

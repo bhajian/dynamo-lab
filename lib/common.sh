@@ -78,3 +78,14 @@ ensure_model_cache() {
   kubectl logs -n "$DYNAMO_NAMESPACE" job/model-cache-init 2>/dev/null | tail -2 || true
   ok "Model cache ready: $MODEL_CACHE_DIR on $MODEL_CACHE_NODE"
 }
+
+# ensure_model_prefetched MODEL: download MODEL into the model cache with a one-off Job (several replicas starting
+# together would otherwise all download it and fail on each other's file locks). Fast when already cached.
+ensure_model_prefetched() {
+  local model="$1"
+  export PREFETCH_MODEL="$model" PREFETCH_JOB="model-prefetch-$(printf '%s' "$model" | sha1sum | cut -c1-10)"
+  log "Making sure $model is in the model cache (job/$PREFETCH_JOB)"
+  render_checked "$ROOT/dynamo/manifests/model-prefetch.yaml" | kubectl apply -n "$DYNAMO_NAMESPACE" -f - >/dev/null
+  kubectl wait --for=condition=complete "job/$PREFETCH_JOB" -n "$DYNAMO_NAMESPACE" --timeout=60m >/dev/null \
+    || die "Model download failed: kubectl logs -n $DYNAMO_NAMESPACE job/$PREFETCH_JOB"
+}

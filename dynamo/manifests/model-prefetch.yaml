@@ -1,0 +1,41 @@
+# Download a model into the persistent model cache once, before several replicas start and race for the
+# same files. Rendered by ensure_model_prefetched (lib/common.sh), which ./lab.sh up calls; a no-op when cached.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __PREFETCH_JOB__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/prefetch: "true"
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: prefetch
+        image: __RUNTIME_IMAGE__
+        command:
+        - python3
+        - -c
+        - |
+          import os
+          from huggingface_hub import snapshot_download
+          path = snapshot_download(os.environ["MODEL"], ignore_patterns=["original/*", "*.pth", "*.gguf", "*.onnx", "*.h5", "*.msgpack"])
+          print("cached:", path)
+        env:
+        - name: MODEL
+          value: "__PREFETCH_MODEL__"
+        - name: HF_HOME
+          value: /model-cache
+        envFrom:
+        - secretRef:
+            name: hf-token-secret
+        volumeMounts:
+        - name: model-cache
+          mountPath: /model-cache
+      volumes:
+      - name: model-cache
+        persistentVolumeClaim:
+          claimName: __MODEL_CACHE_PVC__

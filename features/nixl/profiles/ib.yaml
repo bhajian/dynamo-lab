@@ -1,0 +1,17 @@
+# Profile: InfiniBand/RoCE RDMA with GPUDirect; KV goes NIC<->GPU memory directly. Needs the fabric checks.
+# Rendered and applied by ./lab.sh (up, nixl). Workers load it with envFrom and read it when they start.
+# With this profile workers also request __RDMA_RESOURCE__: __RDMA_COUNT__ (RDMA_ENABLED=true).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nixl-transport
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/nixl-profile: ib
+data:
+  UCX_TLS: "rc_x,rc,cuda_copy,cuda_ipc"
+  UCX_IB_GPU_DIRECT_RDMA: "yes"
+  UCX_RNDV_SCHEME: "get_zcopy"
+  UCX_MAX_RNDV_RAILS: "4"           # stripe large transfers over up to 4 rails (NICs)
+  NCCL_IB_DISABLE: "0"
+  NIXL_LOG_LEVEL: "INFO"

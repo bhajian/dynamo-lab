@@ -1,0 +1,45 @@
+# Dynamo Snapshot 0.2.0 (bundled subchart): checkpoint warmed-up workers (CRIU + cuda-checkpoint), restore new replicas.
+# Installs the Snapshot operator, the privileged node agent DaemonSet (agent + PageBroker sidecar) and the CRDs
+# SnapshotJob / PodSnapshot / PodSnapshotContent, and turns on the Dynamo operator's checkpoint gate
+# (DGD components[].experimental.checkpoint).
+#
+# Needs a ReadWriteMany PV of storage class "snapshot-local" BEFORE the install, or the chart's PVC stays Pending and
+# `helm --wait` times out. ./lab.sh up snapshot creates it first (features/snapshot/hooks.sh,
+# features/snapshot/platform/storage.yaml: a node-local hostPath declared RWX, the recipe of Snapshot's own k3d CI;
+# honest only on a single node). On a multi-node cluster point storage.pvc.storageClass at a real RWX class instead.
+global:
+  snapshot:
+    install: true
+dynamo-operator:
+  checkpoint:
+    enabled: true                  # the operator refuses to start if the Snapshot CRDs are missing
+snapshot:
+  runtime:
+    type: containerd
+    socketPath: /run/k3s/containerd/containerd.sock       # k3s's containerd (default /run/containerd/containerd.sock)
+    storageDir: /var/lib/rancher/k3s/agent/containerd     # mounted into the agent at the same host path
+  storage:
+    type: pvc
+    pvc:
+      create: true                 # RWX PVC "snapshot-pvc" in the platform namespace; binds to the static PV
+      name: snapshot-pvc
+      size: 1Ti                    # <= the PV's capacity (features/snapshot/platform/storage.yaml)
+      storageClass: snapshot-local # no provisioner: only the pre-created PV matches
+  operator:
+    nodeSelector:                  # it mounts the checkpoint PVC (artifact cleanup): keep it on the node with the PV
+      __GPU_NODE_LABEL__: "true"
+    tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  daemonset:
+    runtimeClassName: nvidia
+    resources:
+      requests: {cpu: 2, memory: 1Gi}
+      limits: {cpu: 8, memory: 64Gi}   # CRIU writes the (driver-managed) checkpoint image through this memory
+  pageBroker:
+    staging:
+      sizeLimit: 48Gi              # RAM staging; keep ~16Gi headroom under the agent's memory limit
+    resources:                     # chart default 8 CPU / 32Gi is sized for 8 GPUs (4 GiB pinned ring per GPU)
+      requests: {cpu: 2, memory: 8Gi}
+      limits: {cpu: 32, memory: 256Gi}

@@ -1,0 +1,22 @@
+# GPU time-slicing for the NVIDIA GPU Operator's device plugin: each physical GPU is advertised as
+# __GPU_SLICES__ nvidia.com/gpu, so that many pods can share it (no memory isolation: every pod must limit its
+# own memory, e.g. vLLM --gpu-memory-utilization). Applied by gpu-operator/time-slicing.sh on.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: time-slicing-config
+  namespace: __GPU_OPERATOR_NAMESPACE__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+data:
+  any: |-
+    version: v1
+    flags:
+      migStrategy: none
+    sharing:
+      timeSlicing:
+        renameByDefault: false        # keep the resource name nvidia.com/gpu
+        failRequestsGreaterThanOne: false
+        resources:
+        - name: nvidia.com/gpu
+          replicas: __GPU_SLICES__

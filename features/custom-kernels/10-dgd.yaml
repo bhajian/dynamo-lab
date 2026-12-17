@@ -1,0 +1,62 @@
+# Custom kernels: 1 frontend + __WORKER_REPLICAS__ aggregated vLLM worker(s). With KERNEL_PLUGIN=true each worker
+# mounts the plugin ConfigMap (00-kernel-plugin.yaml) on PYTHONPATH and selects it with VLLM_PLUGINS; vLLM then
+# builds every RMSNorm layer as dynamo_lab_kernels.oot.LabRMSNorm, which runs a Triton kernel. The same image
+# and the same vLLM flags with KERNEL_PLUGIN=false give the baseline for the A/B.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: __FEATURE_DGD__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+spec:
+  backendFramework: vllm
+  components:
+  #@include ../_shared/frontend.yaml
+  - name: worker
+    type: worker
+    replicas: __WORKER_REPLICAS__
+    sharedMemorySize: __WORKER_SHM__
+    podTemplate:
+      #@include ../_shared/pod-meta.yaml
+      spec:
+        #@include ../_shared/placement.yaml
+        containers:
+        - name: main
+          image: __RUNTIME_IMAGE__
+          command: [python3, -m, dynamo.vllm]
+          args:
+          - --model
+          - __MODEL_NAME__
+          - --max-model-len
+          - "__MAX_MODEL_LEN__"
+          - --gpu-memory-utilization
+          - "__WORKER_GPU_MEM_UTIL__"
+          - __VLLM_EXTRA_ARGS__ #@split
+          #@include ../_shared/worker-env.yaml
+          #@if KERNEL_PLUGIN
+          - name: PYTHONPATH                   # the plugin's package + .dist-info (entry point discovery)
+            value: __KERNEL_PLUGIN_DIR__
+          - name: VLLM_PLUGINS                 # allowlist of vllm.general_plugins to load (also a compile-cache key)
+            value: __KERNEL_VLLM_PLUGINS__
+          #@endif
+          #@include ../_shared/worker-resources.yaml
+          #@if KERNEL_PLUGIN
+          - name: kernel-plugin
+            mountPath: __KERNEL_PLUGIN_DIR__
+            readOnly: true
+          #@endif
+        #@include ../_shared/pod-volumes.yaml
+        #@if KERNEL_PLUGIN
+        - name: kernel-plugin
+          configMap:
+            name: __FEATURE_DGD__-plugin
+            items:                             # ConfigMap keys -> package layout on PYTHONPATH
+            - {key: init.py, path: dynamo_lab_kernels/__init__.py}
+            - {key: oot.py, path: dynamo_lab_kernels/oot.py}
+            - {key: ops.py, path: dynamo_lab_kernels/ops.py}
+            - {key: METADATA, path: dynamo_lab_kernels-0.1.0.dist-info/METADATA}
+            - {key: entry_points.txt, path: dynamo_lab_kernels-0.1.0.dist-info/entry_points.txt}
+        #@endif
+---
+#@include ../_shared/nodeport.yaml

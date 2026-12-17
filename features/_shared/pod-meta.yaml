@@ -1,0 +1,4 @@
+metadata:
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    kai.scheduler/queue: __KAI_QUEUE__     #@if LAB_SCHEDULER=kai-scheduler

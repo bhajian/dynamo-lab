@@ -1,0 +1,138 @@
+# ModelExpress server __MX_SERVER_IMAGE__: the gRPC coordinator that tells a new vLLM worker which running peer
+# already holds the weights. It moves no weights itself (pure P2P mode, no PVC): the first replica loads from
+# disk and publishes; later replicas pull from it over NIXL. Plain manifests equivalent to the MX 0.8.0 Helm chart
+# with MX_METADATA_BACKEND=kubernetes, rbac.enabled=true, automount=true, persistence.enabled=false
+# (chart templates/{serviceaccount,rbac,deployment,service}.yaml; the RBAC is a namespaced Role, as in the
+# MX CI manifest ci/k8s/server/rbac-modelmetadata.yaml, because the server only touches its own namespace).
+# Workers reach it at __MX_SERVER_NAME__.__DYNAMO_NAMESPACE__.svc.cluster.local:__MX_SERVER_PORT__.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: __MX_SERVER_NAME__
+  labels:
+    app.kubernetes.io/name: modelexpress
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+automountServiceAccountToken: true         # the kubernetes backend talks to the API server with this token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: __MX_SERVER_NAME__-metadata
+  labels:
+    app.kubernetes.io/name: modelexpress
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+rules:
+- apiGroups: [modelexpress.nvidia.com]     # P2P source discovery (ModelMetadata) and download registry (ModelCacheEntry)
+  resources: [modelmetadatas, modelmetadatas/status, modelcacheentries, modelcacheentries/status]
+  verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [""]                          # tensor-descriptor ConfigMaps
+  resources: [configmaps]
+  verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: __MX_SERVER_NAME__-metadata
+  labels:
+    app.kubernetes.io/name: modelexpress
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: __MX_SERVER_NAME__-metadata
+subjects:
+- kind: ServiceAccount
+  name: __MX_SERVER_NAME__
+  namespace: __DYNAMO_NAMESPACE__
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: __MX_SERVER_NAME__
+  labels:
+    app.kubernetes.io/name: modelexpress
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: modelexpress
+      dynamo-lab/feature: __FEATURE__
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: modelexpress
+        app.kubernetes.io/part-of: dynamo-lab
+        dynamo-lab/feature: __FEATURE__
+    spec:
+      serviceAccountName: __MX_SERVER_NAME__
+      securityContext:                     # the image runs as 1000:1000 (chart podSecurityContext)
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+      - name: modelexpress
+        image: __MX_SERVER_IMAGE__
+        imagePullPolicy: IfNotPresent      # image CMD ./modelexpress-server, WORKDIR /app, cache /app/cache
+        ports:
+        - name: grpc
+          containerPort: __MX_SERVER_PORT__
+        - name: metrics
+          containerPort: 9401
+        env:
+        - name: MODEL_EXPRESS_SERVER_PORT
+          value: "__MX_SERVER_PORT__"
+        - name: MODEL_EXPRESS_SERVER_METRICS_PORT
+          value: "9401"
+        - name: MODEL_EXPRESS_LOG_LEVEL
+          value: info
+        - name: MX_METADATA_BACKEND        # required; kubernetes = ModelMetadata/ModelCacheEntry CRs (00-mx-crds.yaml)
+          value: kubernetes
+        - name: MX_METADATA_NAMESPACE      # CRs live next to the server (and the DGD), so they get pod ownerReferences
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        readinessProbe:
+          tcpSocket:
+            port: __MX_SERVER_PORT__
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        livenessProbe:
+          tcpSocket:
+            port: __MX_SERVER_PORT__
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: 200m
+            memory: 128Mi
+            ephemeral-storage: 256Mi
+          limits:
+            memory: 2Gi
+            ephemeral-storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: __MX_SERVER_NAME__
+  labels:
+    app.kubernetes.io/name: modelexpress
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: modelexpress
+    dynamo-lab/feature: __FEATURE__
+  ports:
+  - name: grpc                             # gRPC only (HTTP/2)
+    port: __MX_SERVER_PORT__
+    targetPort: __MX_SERVER_PORT__
+  - name: metrics
+    port: 9401
+    targetPort: 9401
