@@ -3,24 +3,20 @@
 # so the tests run from the control-plane machine without extra tools in the containers.
 
 NS="$DYNAMO_NAMESPACE"
-FRONTEND_PORT="${FRONTEND_PORT:-8000}"
-FRONTEND_URL="http://127.0.0.1:$FRONTEND_PORT"
-_PF_PIDS=()
+# Features publish their frontend on the NodePort $LAB_NODE_PORT (features/_shared/nodeport.yaml).
+FRONTEND_URL="${FRONTEND_URL:-http://127.0.0.1:$LAB_NODE_PORT}"
 
 section() { printf '\n\033[1;35m==== %s ====\033[0m\n' "$*"; }
 
-_cleanup_pf() { local p; for p in "${_PF_PIDS[@]:-}"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done; }
-trap _cleanup_pf EXIT
-
-# frontend_forward [dgd]: port-forward the DGD's frontend Service to localhost:$FRONTEND_PORT and wait for /health.
-frontend_forward() {
-  local dgd="${1:-$FEATURE_DGD}"
-  kubectl port-forward -n "$NS" "service/${dgd}-frontend" "$FRONTEND_PORT:8000" >/dev/null 2>&1 &
-  _PF_PIDS+=($!)
-  local _
-  for _ in $(seq 1 60); do curl -sf "$FRONTEND_URL/health" >/dev/null 2>&1 && return 0; sleep 2; done
-  die "Frontend service/${dgd}-frontend not healthy on $FRONTEND_URL"
+# frontend_wait [TIMEOUT_S]: wait until the frontend answers /health and lists a model on /v1/models.
+frontend_wait() {
+  local timeout="${1:-300}" start; start=$(date +%s)
+  until curl -sf "$FRONTEND_URL/v1/models" 2>/dev/null | grep -q '"id"'; do
+    (( $(date +%s) - start > timeout )) && die "Frontend $FRONTEND_URL has no model after ${timeout}s (kubectl get pods -n $NS)"
+    sleep 3
+  done
 }
+frontend_forward() { frontend_wait "$@"; }   # older name
 
 # chat PROMPT [MAX_TOKENS]: one non-streaming chat completion; prints the reply text.
 chat() {
@@ -66,13 +62,14 @@ pod_metrics() {
 }
 
 # metric_sum POD PORT REGEX: sum of all samples whose line matches REGEX (0 if none).
+# Anchor counters on their _total series: a bare prefix also matches the *_created timestamps.
 metric_sum() {
   pod_metrics "$1" "$2" "$3" | awk '{s+=$NF} END {printf "%.0f\n", s+0}'
 }
 
-# logs_grep POD REGEX [SINCE]: matching lines from the pod's main container log.
+# logs_grep POD REGEX [SINCE]: matching lines from the pod's main container log (colour codes removed).
 logs_grep() {
-  kubectl logs -n "$NS" "$1" -c main --since="${3:-24h}" 2>/dev/null | grep -E "$2" || true
+  kubectl logs -n "$NS" "$1" -c main --since="${3:-24h}" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -E "$2" || true
 }
 
 # wait_replicas COMPONENT_TYPE N [TIMEOUT_S]: wait until N pods of the type are Ready; prints elapsed seconds.
@@ -98,6 +95,30 @@ p = json.load(sys.stdin)
 t = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ")
 ready = [c for c in p["status"].get("conditions", []) if c["type"] == "Ready" and c["status"] == "True"]
 print(int((t(ready[0]["lastTransitionTime"]) - t(p["metadata"]["creationTimestamp"])).total_seconds()) if ready else "not-ready")'
+}
+
+# chat_json SYSTEM USER [MAX_TOKENS]: chat completion that also asks for the serving worker ids (nvext);
+# prints one JSON line: {"worker": <decode worker id>, "prefill_worker": ..., "cached": <cached prompt tokens>,
+# "prompt_tokens": ..., "ms": <latency>, "text": ...}.
+chat_json() {
+  "$PY" -I - "$FRONTEND_URL" "$MODEL_NAME" "$1" "$2" "${3:-16}" <<'PYEOF'
+import json, sys, time, urllib.request
+url, model, system, user, max_tokens = sys.argv[1:6]
+body = {"model": model, "max_tokens": int(max_tokens), "temperature": 0,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "nvext": {"extra_fields": ["worker_id"]}}
+t = time.time()
+req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
+                             headers={"Content-Type": "application/json"})
+r = json.load(urllib.request.urlopen(req, timeout=600))
+ms = int((time.time() - t) * 1000)
+wid = (r.get("nvext") or {}).get("worker_id") or {}
+usage = r.get("usage") or {}
+print(json.dumps({"worker": wid.get("decode_worker_id"), "prefill_worker": wid.get("prefill_worker_id"),
+                  "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+                  "prompt_tokens": usage.get("prompt_tokens"), "ms": ms,
+                  "text": (r["choices"][0]["message"].get("content") or "")[:80]}))
+PYEOF
 }
 
 # rerender_apply: re-render this feature (with the current environment) and apply it; used by scale tests.

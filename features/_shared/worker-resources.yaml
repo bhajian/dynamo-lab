@@ -1,0 +1,13 @@
+resources:
+  requests:
+    memory: __WORKER_MEMORY__
+    ephemeral-storage: __WORKER_EPHEMERAL_STORAGE__
+  limits:
+    nvidia.com/gpu: "__WORKER_GPUS__"
+    __RDMA_RESOURCE__: "__RDMA_COUNT__"  #@if RDMA_ENABLED
+securityContext:
+  capabilities:
+    add: [IPC_LOCK, SYS_RESOURCE]        # pinned host memory for CUDA, NIXL and RDMA registration
+volumeMounts:
+- name: model-cache
+  mountPath: /model-cache

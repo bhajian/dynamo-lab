@@ -1,0 +1,3 @@
+schedulerName: kai-scheduler             #@if LAB_SCHEDULER=kai-scheduler
+nodeSelector:
+  __GPU_NODE_LABEL__: "true"

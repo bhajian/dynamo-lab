@@ -1,0 +1,44 @@
+# KV-cache-aware routing: 1 frontend in __ROUTER_MODE__ mode + __WORKER_REPLICAS__ aggregated vLLM workers.
+# Every worker publishes KV-cache events (block stored/removed) over ZMQ; the frontend keeps a radix tree of
+# which worker holds which prefix blocks and routes each request to the cheapest worker (overlap vs load).
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: __FEATURE_DGD__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+spec:
+  backendFramework: vllm
+  components:
+  #@include ../_shared/frontend.yaml
+  - name: worker
+    type: worker
+    replicas: __WORKER_REPLICAS__
+    sharedMemorySize: __WORKER_SHM__
+    podTemplate:
+      #@include ../_shared/pod-meta.yaml
+      spec:
+        #@include ../_shared/placement.yaml
+        containers:
+        - name: main
+          image: __RUNTIME_IMAGE__
+          command: [python3, -m, dynamo.vllm]
+          args:
+          - --model
+          - __MODEL_NAME__
+          - --max-model-len
+          - "__MAX_MODEL_LEN__"
+          - --gpu-memory-utilization
+          - "__WORKER_GPU_MEM_UTIL__"
+          - --block-size
+          - "__KV_BLOCK_SIZE__"
+          - --enable-prefix-caching
+          - --kv-events-config                 # publish KV events for the router
+          - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}'
+          - __VLLM_EXTRA_ARGS__ #@split
+          #@include ../_shared/worker-env.yaml
+          #@include ../_shared/worker-resources.yaml
+        #@include ../_shared/pod-volumes.yaml
+---
+#@include ../_shared/nodeport.yaml

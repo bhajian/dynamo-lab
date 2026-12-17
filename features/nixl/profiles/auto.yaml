@@ -1,0 +1,11 @@
+# Profile: UCX chooses transports itself (InfiniBand if present, else TCP); GPU-resident KV buffer. Experiments.
+# Rendered and applied by ./lab.sh (up, nixl). Workers load it with envFrom and read it when they start.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nixl-transport
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/nixl-profile: auto
+data:
+  NIXL_LOG_LEVEL: "INFO"

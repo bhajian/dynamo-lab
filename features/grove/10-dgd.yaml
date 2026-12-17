@@ -1,0 +1,119 @@
+# Grove + KAI: a disaggregated graph (Frontend + __PREFILL_REPLICAS__ prefill + __DECODE_REPLICAS__ decode, KV over NIXL with the
+# active NIXL profile) that the Dynamo operator turns into a Grove PodCliqueSet "__FEATURE_DGD__":
+#   PodCliqueSet __FEATURE_DGD__ -> PodCliques frontend, prefill, decode (one per component; a multinode component
+#   becomes a PodCliqueScalingGroup with <name>-ldr / <name>-wkr cliques) -> PodGang __FEATURE_DGD__-0-<epoch> (the gang:
+#   minAvailable pods of every clique; Grove v0.2 names gangs by a unix-nano epoch) -> KAI PodGroup of the same
+#   name in queue __KAI_QUEUE__.
+# KAI binds a gang only when all its minimum pods fit, so a graph never starts half-placed.
+# Nothing here asks for Grove: with Grove installed it is the default provider for every new DGD.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: __FEATURE_DGD__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+  annotations:
+    # KAI queue the operator puts on every PodClique (validated to exist; default "dynamo"). Must be on
+    # metadata.annotations of the DGD. Opt a DGD OUT of Grove instead with  nvidia.com/enable-grove: "false".
+    nvidia.com/kai-scheduler-queue: __KAI_QUEUE__
+spec:
+  backendFramework: vllm
+  components:
+  #@include ../_shared/frontend.yaml
+  - name: prefill
+    type: prefill
+    replicas: __PREFILL_REPLICAS__
+    sharedMemorySize: __WORKER_SHM__
+    #@if MULTINODE_NODES!=1
+    multinode:                           # each replica = __MULTINODE_NODES__ pods (leader + workers), one vLLM engine
+      nodeCount: __MULTINODE_NODES__
+    #@endif
+    podTemplate:
+      #@include ../_shared/pod-meta.yaml
+      spec:
+        #@include ../_shared/placement.yaml
+        containers:
+        - name: main
+          image: __RUNTIME_IMAGE__
+          command: [python3, -m, dynamo.vllm]
+          args:
+          - --model
+          - __MODEL_NAME__
+          - --max-model-len
+          - "__MAX_MODEL_LEN__"
+          - --gpu-memory-utilization
+          - "__WORKER_GPU_MEM_UTIL__"
+          - --tensor-parallel-size               # TP*PP > GPUs per pod -> operator adds the multinode launch flags
+          - "__WORKER_TP__"
+          - --pipeline-parallel-size
+          - "__WORKER_PP__"
+          - --disaggregation-mode
+          - prefill
+          - --kv-transfer-config
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"__NIXL_KV_BUFFER_DEVICE__"}' #@if MULTINODE_NODES=1
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"__NIXL_KV_BUFFER_DEVICE__","engine_id":"__FEATURE_DGD__-prefill-engine"}' #@if MULTINODE_NODES!=1
+          - __VLLM_EXTRA_ARGS__ #@split
+          #@include ../_shared/worker-env.yaml
+          - name: VLLM_NIXL_SIDE_CHANNEL_HOST    # NIXL handshake address = this pod's IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          #@include ../_shared/worker-resources.yaml
+        #@include ../_shared/pod-volumes.yaml
+  - name: decode
+    type: decode
+    replicas: __DECODE_REPLICAS__
+    sharedMemorySize: __WORKER_SHM__
+    #@if MULTINODE_NODES!=1
+    multinode:
+      nodeCount: __MULTINODE_NODES__
+    #@endif
+    #@if DECODE_MIN_AVAILABLE!=
+    providerOverride:                    # Grove-native gang minimum: this many decode replicas are placed with the rest or none is
+      apiVersion: grove.io/v1alpha1
+      #@if MULTINODE_NODES=1
+      target: PodCliqueTemplateSpec
+      value:
+        spec:
+          minAvailable: __DECODE_MIN_AVAILABLE__
+      #@else
+      target: PodCliqueScalingGroupConfig
+      value:
+        minAvailable: __DECODE_MIN_AVAILABLE__
+      #@endif
+    #@endif
+    podTemplate:
+      #@include ../_shared/pod-meta.yaml
+      spec:
+        #@include ../_shared/placement.yaml
+        containers:
+        - name: main
+          image: __RUNTIME_IMAGE__
+          command: [python3, -m, dynamo.vllm]
+          args:
+          - --model
+          - __MODEL_NAME__
+          - --max-model-len
+          - "__MAX_MODEL_LEN__"
+          - --gpu-memory-utilization
+          - "__WORKER_GPU_MEM_UTIL__"
+          - --tensor-parallel-size
+          - "__WORKER_TP__"
+          - --pipeline-parallel-size
+          - "__WORKER_PP__"
+          - --disaggregation-mode
+          - decode
+          - --kv-transfer-config
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"__NIXL_KV_BUFFER_DEVICE__"}' #@if MULTINODE_NODES=1
+          - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"__NIXL_KV_BUFFER_DEVICE__","engine_id":"__FEATURE_DGD__-decode-engine"}' #@if MULTINODE_NODES!=1
+          - __VLLM_EXTRA_ARGS__ #@split
+          #@include ../_shared/worker-env.yaml
+          - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          #@include ../_shared/worker-resources.yaml
+        #@include ../_shared/pod-volumes.yaml
+---
+#@include ../_shared/nodeport.yaml

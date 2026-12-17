@@ -1,0 +1,84 @@
+# Model Express: 1 frontend + __WORKER_REPLICAS__ aggregated vLLM workers started with --load-format __MX_LOAD_FORMAT__.
+# The ModelExpress 0.8.0 vLLM plugin (shipped in the runtime image) runs a loader chain per worker:
+#   rdma (pull from a READY peer over NIXL) -> server-cache -> instant_tensor -> model_streamer -> gds -> default (disk)
+# The first replica finds no peer and loads from the model cache on disk, then publishes its weights (once
+# http://127.0.0.1:9090/health is 200). Every replica added later pulls the weights from a published peer.
+# "rdma" is only the strategy's name: UCX inside NIXL picks the transport. With NIXL_PROFILE=tcp it is TCP with
+# GPU<->host staging (NIXL_UCX_TLS); with NIXL_PROFILE=ib it is InfiniBand/RoCE GPUDirect.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: __FEATURE_DGD__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+spec:
+  backendFramework: vllm
+  components:
+  #@include ../_shared/frontend.yaml
+  - name: worker
+    type: worker
+    replicas: __WORKER_REPLICAS__
+    sharedMemorySize: __WORKER_SHM__
+    podTemplate:
+      #@include ../_shared/pod-meta.yaml
+      spec:
+        #@include ../_shared/placement.yaml
+        containers:
+        - name: main
+          image: __RUNTIME_IMAGE__
+          command: [python3, -m, dynamo.vllm]
+          args:
+          - --model
+          - __MODEL_NAME__
+          - --load-format                      # modelexpress = MX loader chain; auto = plain disk load (baseline)
+          - __MX_LOAD_FORMAT__
+          - --max-model-len
+          - "__MAX_MODEL_LEN__"
+          - --gpu-memory-utilization
+          - "__WORKER_GPU_MEM_UTIL__"
+          - __VLLM_EXTRA_ARGS__ #@split
+          #@include ../_shared/worker-env.yaml
+          - name: MX_SERVER_ADDRESS              # where the MX client finds the coordinator (05-mx-server.yaml)
+            value: __MX_SERVER_NAME__.__DYNAMO_NAMESPACE__.svc.cluster.local:__MX_SERVER_PORT__
+          # Same server. The MX client prefers this variable; setting it here also beats a platform-wide
+          # dynamo-operator.modelExpressURL, which the operator would otherwise inject.
+          - name: MODEL_EXPRESS_URL
+            value: http://__MX_SERVER_NAME__.__DYNAMO_NAMESPACE__.svc.cluster.local:__MX_SERVER_PORT__
+          - name: MX_WORKER_HOST                 # address peers use to reach this pod's NIXL (5555+dev) and gRPC (6555+dev)
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          - name: MX_ARTIFACT_READY_URL          # Dynamo serves health on 9090 (MX's default :8000 does not exist here);
+            value: http://127.0.0.1:9090/health  # a source is published only once this returns 200
+          - name: MX_ARTIFACT_TRANSFER           # also hand torch.compile/Triton/FlashInfer caches to new replicas
+            value: "__MX_ARTIFACT_TRANSFER__"
+          - name: MX_PUBLISH_TIMEOUT_SECS        # 0 = keep waiting for /health however slow the first start is
+            value: "__MX_PUBLISH_TIMEOUT_SECS__"
+          - name: MX_P2P_SOURCE_SELECTOR         # random | load_aware | rendezvous_hash | topology_aware
+            value: __MX_P2P_SOURCE_SELECTOR__
+          - name: MODEL_EXPRESS_LOG_LEVEL
+            value: __MODEL_EXPRESS_LOG_LEVEL__
+          - name: MX_METRICS_ENABLED             # client metrics (mx_load_seconds, mx_p2p_transfer_seconds, ...)
+            value: "1"
+          - name: MX_METRICS_PORT
+            value: "__MX_METRICS_PORT__"
+          #@if NIXL_PROFILE=tcp
+          # UCX_TLS for MX's own NIXL agent only (set while MX creates it). Plain "tcp" makes UCX treat GPU memory
+          # as host memory and MX silently falls back to disk; cuda_copy stages GPU memory through the host.
+          - name: NIXL_UCX_TLS
+            value: __MX_NIXL_UCX_TLS__
+          # The tcp profile's eager-only "inf" is tuned for KV transfers; MX's TCP CI runs with the UCX default.
+          # This aggregated demo has no KV transfer, so MX is the only NIXL user in the pod.
+          - name: UCX_RNDV_THRESH
+            value: __MX_UCX_RNDV_THRESH__
+          #@endif
+          #@if NIXL_PROFILE=ib
+          # Pin each rank to its nearest InfiniBand NIC (MX's workaround for openucx/ucx#11259).
+          - name: MX_RDMA_NIC_PIN
+            value: __MX_RDMA_NIC_PIN__
+          #@endif
+          #@include ../_shared/worker-resources.yaml
+        #@include ../_shared/pod-volumes.yaml
+---
+#@include ../_shared/nodeport.yaml

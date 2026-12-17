@@ -1,0 +1,65 @@
+# Checkpoint store for Dynamo Snapshot on a single node. Applied by features/snapshot/hooks.sh (pre_up) BEFORE the
+# "snapshot" platform overlay is installed: the chart creates PVC snapshot-pvc (ReadWriteMany, storage class
+# snapshot-local) and its operator and agent pods mount it, so `helm --wait` needs this PV to exist.
+#
+#   Job               snapshot-storage-init   creates __SNAPSHOT_DIR__ on __SNAPSHOT_NODE__, mode 1777 (PageBroker
+#                                             writes there; Snapshot's own k3d CI needed the same chmod)
+#   PersistentVolume  __SNAPSHOT_PV__   hostPath __SNAPSHOT_DIR__ declared ReadWriteMany. Kubernetes does not
+#                                             check that a hostPath is really shared: honest on ONE node only (the
+#                                             recipe of snapshot/hack/k3d-cpu-e2e.sh). Retain: checkpoints and the PV
+#                                             survive ./lab.sh down. On several nodes use a real RWX class instead.
+# Not a NN-*.yaml template on purpose: ./lab.sh down must not delete it while the platform still mounts it.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: snapshot-storage-init
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/hostname: __SNAPSHOT_NODE__
+      containers:
+      - name: init
+        image: __RUNTIME_IMAGE__              # already on GPU nodes; avoids pulling another image
+        command: [sh, -c, "mkdir -p /host-dir && chmod 1777 /host-dir && df -h /host-dir"]
+        securityContext:
+          runAsUser: 0
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+        volumeMounts:
+        - name: host-dir
+          mountPath: /host-dir
+      volumes:
+      - name: host-dir
+        hostPath:
+          path: __SNAPSHOT_DIR__
+          type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: __SNAPSHOT_PV__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+spec:
+  capacity:
+    storage: 1Ti                             # >= snapshot.storage.pvc.size in dynamo/platform/overlays/snapshot.yaml
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: snapshot-local           # no StorageClass object or provisioner: only this PV matches the PVC
+  volumeMode: Filesystem
+  hostPath:
+    path: __SNAPSHOT_DIR__
+    type: DirectoryOrCreate
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values: [__SNAPSHOT_NODE__]

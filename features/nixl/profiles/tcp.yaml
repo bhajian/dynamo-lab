@@ -1,0 +1,14 @@
+# Profile: UCX over TCP, KV staged in host memory. Works anywhere (no InfiniBand needed); slowest.
+# Rendered and applied by ./lab.sh (up, nixl). Workers load it with envFrom and read it when they start.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nixl-transport
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/nixl-profile: tcp
+data:
+  UCX_TLS: "tcp,self,cuda_copy"     # no shm/cuda_ipc between pods; cuda_copy stages GPU<->host
+  UCX_RNDV_THRESH: "inf"            # eager protocol only: the TCP rendezvous path is fragile with GPU memory
+  NCCL_IB_DISABLE: "1"
+  NIXL_LOG_LEVEL: "INFO"

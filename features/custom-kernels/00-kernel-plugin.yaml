@@ -1,0 +1,29 @@
+# The kernel plugin as a ConfigMap: the Python package (source in plugin/dynamo_lab_kernels/) plus a minimal
+# .dist-info whose entry_points.txt registers it in the vllm.general_plugins group. ConfigMap keys cannot hold
+# "/", so the worker's volume maps each key to its nested path with `items` (10-dgd.yaml). With the volume
+# directory on PYTHONPATH, importlib.metadata.entry_points() finds the .dist-info and vLLM loads the plugin
+# in the dynamo.vllm process, the EngineCore and every GPU worker. No pip, no init container, no new image.
+# Editing the source: change plugin/, ./lab.sh up custom-kernels, then restart the workers (pods read the
+# files once at start).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: __FEATURE_DGD__-plugin
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+data:
+  METADATA: |
+    Metadata-Version: 2.1
+    Name: dynamo-lab-kernels
+    Version: 0.1.0
+    Summary: Triton RMSNorm for vLLM, loaded as a vllm.general_plugins entry point
+  entry_points.txt: |
+    [vllm.general_plugins]
+    dynamo_lab_kernels = dynamo_lab_kernels:register
+  init.py: |
+    #@include plugin/dynamo_lab_kernels/__init__.py
+  oot.py: |
+    #@include plugin/dynamo_lab_kernels/oot.py
+  ops.py: |
+    #@include plugin/dynamo_lab_kernels/ops.py

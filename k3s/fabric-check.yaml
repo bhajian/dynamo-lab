@@ -1,0 +1,147 @@
+# One short-lived pod per GPU node that reports the node's GPU interconnect: NVLink / NVSwitch fabric,
+# InfiniBand / RoCE ports, GPUDirect RDMA (nvidia_peermem or DMA-BUF). Rendered and applied once per node by
+# k3s/check-fabric.sh, which reads the "@@CHECK" lines from its log, adds the Kubernetes-side checks and deletes it.
+#
+# How it sees the GPUs without requesting one: runtimeClassName nvidia + NVIDIA_VISIBLE_DEVICES=all. With the
+# GPU Operator's toolkit in CDI mode, the nvidia runtime turns that variable into the CDI device
+# management.nvidia.com/gpu=all (all GPUs + nvidia-smi). No nvidia.com/gpu is requested, so the check runs even
+# when every GPU (or time-slice) is in use and does not disturb running workloads.
+# Host state is read through read-only hostPath mounts of /sys and /dev; nothing on the node is changed.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: __FABRIC_POD__
+  labels:
+    app.kubernetes.io/name: fabric-check
+    app.kubernetes.io/part-of: dynamo-lab
+spec:
+  nodeName: __FABRIC_NODE__               # pinned: bypasses the scheduler (and KAI), no GPU accounting
+  restartPolicy: Never
+  runtimeClassName: nvidia
+  activeDeadlineSeconds: __FABRIC_TIMEOUT__     # includes the image pull on a new node
+  terminationGracePeriodSeconds: 1
+  tolerations:
+  - operator: Exists                      # GPU nodes are often tainted
+  containers:
+  - name: check
+    image: __FABRIC_IMAGE__
+    imagePullPolicy: IfNotPresent
+    env:
+    - {name: NVIDIA_VISIBLE_DEVICES, value: all}
+    - {name: NVIDIA_DRIVER_CAPABILITIES, value: utility}     # nvidia-smi only; no CUDA libraries needed
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 256Mi}
+    volumeMounts:
+    - {name: host-sys, mountPath: /host/sys, readOnly: true}
+    - {name: host-dev, mountPath: /host/dev, readOnly: true}
+    command: [sh, -c]
+    args:
+    - |
+      # Output: evidence sections ("== title") and one "@@CHECK <name> <PASS|WARN|FAIL|SKIP> <detail>" per check.
+      S=/host/sys
+      check() { echo "@@CHECK $*"; }
+      sec() { echo; echo "== $*"; }
+
+      sec "node"
+      echo "kernel: $(uname -r)"
+      DRV="$(cat /proc/driver/nvidia/version 2>/dev/null | head -1)"
+      [ -n "$DRV" ] || DRV="nvidia module $(cat $S/module/nvidia/version 2>/dev/null)"
+      echo "driver: $DRV"
+      OPEN=no; echo "$DRV" | grep -q "Open Kernel Module" && OPEN=yes
+
+      # ---- GPUs (nvidia-smi injected by the NVIDIA container toolkit) ----
+      NGPU=0
+      if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/tmp/gpus 2>&1; then
+        NGPU=$(grep -c '^GPU ' /tmp/gpus)
+        sec "nvidia-smi -L"; cat /tmp/gpus
+        check gpus-visible PASS "$NGPU GPU(s): $(sed -n 's/^GPU 0: \(.*\) (UUID.*/\1/p' /tmp/gpus)"
+      else
+        sec "nvidia-smi"; cat /tmp/gpus 2>/dev/null || echo "nvidia-smi not found in the container"
+        check gpus-visible FAIL "nvidia-smi unavailable: the nvidia runtime did not inject the driver (check the toolkit pod and runtimeClass nvidia)"
+      fi
+
+      # ---- NVLink ----
+      if [ "$NGPU" -gt 0 ]; then
+        sec "nvidia-smi topo -m"; nvidia-smi topo -m 2>&1
+        sec "nvidia-smi nvlink --status"; nvidia-smi nvlink --status >/tmp/nvl 2>&1; head -40 /tmp/nvl
+        [ "$(wc -l </tmp/nvl)" -gt 40 ] && echo "... ($(wc -l </tmp/nvl) lines)"
+        UP=$(grep -cE 'Link [0-9]+: [0-9.]+ GB/s' /tmp/nvl)
+        DOWN=$(grep -ciE 'Link [0-9]+: .*inactive' /tmp/nvl)
+        # GPU rows of the topology matrix that contain an NV<n> entry = GPU pairs connected by NVLink.
+        NVPAIRS=$(nvidia-smi topo -m 2>/dev/null | grep -E '^GPU[0-9]' | grep -cE '[[:space:]]NV[0-9]+')
+        if [ "$NGPU" -eq 1 ]; then
+          check nvlink SKIP "1 GPU on this node: no GPU-to-GPU NVLink to use ($UP links up, $DOWN inactive)"
+        elif [ "$NVPAIRS" -gt 0 ] && [ "$DOWN" -eq 0 ]; then
+          check nvlink PASS "$NVPAIRS/$NGPU GPUs have NV# peers in topo -m; $UP links up, 0 inactive"
+        elif [ "$NVPAIRS" -gt 0 ]; then
+          check nvlink WARN "$NVPAIRS/$NGPU GPUs have NV# peers but $DOWN link(s) inactive ($UP up): bandwidth reduced"
+        else
+          check nvlink WARN "$NGPU GPUs, no NV# entries in topo -m: GPUs talk over PCIe (no NVLink or bridges)"
+        fi
+
+        # ---- NVSwitch fabric (HGX / NVL systems; needs nvidia-fabricmanager on the host) ----
+        sec "nvidia-smi -q (Fabric)"
+        nvidia-smi -q 2>/dev/null | awk '/^    Fabric$/{f=1; print; next} f && /^    [A-Z]/{f=0} f' | tee /tmp/fab
+        FSTATE=$(awk -F': ' '/State/{gsub(/ +$/,"",$2); print $2; exit}' /tmp/fab)
+        FSTATUS=$(awk -F': ' '/Status/{gsub(/ +$/,"",$2); print $2; exit}' /tmp/fab)
+        case "$FSTATE" in
+          Completed) if [ "$FSTATUS" = Success ]; then check nvswitch-fabric PASS "fabric state Completed, status Success"
+                     else check nvswitch-fabric FAIL "fabric state Completed, status '$FSTATUS'"; fi ;;
+          ""|N/A|"Not Supported") check nvswitch-fabric SKIP "GPU reports no NVSwitch fabric (state N/A): PCIe/bridge system, or a GPU not registered with fabric manager" ;;
+          *)         check nvswitch-fabric FAIL "fabric state '$FSTATE' status '$FSTATUS': is nvidia-fabricmanager running on the host?" ;;
+        esac
+      fi
+
+      # ---- InfiniBand / RoCE ----
+      sec "RDMA devices (/sys/class/infiniband)"
+      NPORT=0; NACT=0
+      if [ -d $S/class/infiniband ] && [ -n "$(ls $S/class/infiniband 2>/dev/null)" ]; then
+        printf '%-12s %-4s %-10s %-12s %-28s %s\n' DEVICE PORT STATE PHYS_STATE RATE LINK_LAYER
+        for d in $S/class/infiniband/*; do
+          for p in $d/ports/*; do
+            [ -d "$p" ] || continue
+            st=$(cat $p/state 2>/dev/null); ph=$(cat $p/phys_state 2>/dev/null)
+            printf '%-12s %-4s %-10s %-12s %-28s %s\n' "$(basename $d)" "$(basename $p)" "${st#*: }" "${ph#*: }" \
+              "$(cat $p/rate 2>/dev/null)" "$(cat $p/link_layer 2>/dev/null)"
+            NPORT=$((NPORT+1))
+            echo "$st" | grep -q ACTIVE && echo "$ph" | grep -q LinkUp && NACT=$((NACT+1))
+          done
+        done
+        LL=$(cat $S/class/infiniband/*/ports/*/link_layer 2>/dev/null | sort | uniq -c | awk '{printf "%s%s x%s", s, $2, $1; s=", "}')
+        echo "/dev/infiniband: $(ls /host/dev/infiniband 2>/dev/null | tr '\n' ' ')"
+        if [ "$NACT" -eq "$NPORT" ]; then check rdma-ports PASS "$NACT/$NPORT ports ACTIVE/LinkUp ($LL)"
+        elif [ "$NACT" -gt 0 ]; then check rdma-ports WARN "$NACT/$NPORT ports ACTIVE/LinkUp ($LL); the rest are down"
+        else check rdma-ports FAIL "0/$NPORT ports ACTIVE/LinkUp ($LL): cables, subnet manager (IB) or switch config (RoCE)"; fi
+        [ -n "$(ls /host/dev/infiniband/uverbs* 2>/dev/null)" ] || check rdma-uverbs FAIL "no /dev/infiniband/uverbs*: ib_uverbs not loaded, userspace verbs cannot work"
+      else
+        echo "none (no InfiniBand/RoCE HCA, or the RDMA drivers are not loaded)"
+        check rdma-ports SKIP "no RDMA devices: NIXL can only use TCP across pods (./lab.sh nixl tcp)"
+      fi
+
+      # ---- GPUDirect RDMA: NIC <-> GPU memory without a host copy ----
+      sec "GPUDirect RDMA"
+      PEER=""
+      for m in nvidia_peermem nv_peer_mem; do
+        { [ -d $S/module/$m ] || grep -q "^$m " /proc/modules 2>/dev/null; } && PEER=$m
+      done
+      KMAJ=$(uname -r | cut -d. -f1); KMIN=$(uname -r | cut -d. -f2)
+      DMABUF=no; { [ "$KMAJ" -gt 5 ] || { [ "$KMAJ" -eq 5 ] && [ "$KMIN" -ge 12 ]; }; } && [ "$OPEN" = yes ] && DMABUF=yes
+      echo "peer-memory module: ${PEER:-not loaded}"
+      echo "DMA-BUF capable (open kernel module + kernel >= 5.12): $DMABUF (open module: $OPEN, kernel $(uname -r))"
+      echo "gdrcopy (/dev/gdrdrv): $([ -e /host/dev/gdrdrv ] && echo present || echo absent)"
+      if [ "$NPORT" -eq 0 ]; then
+        check gpudirect-rdma SKIP "no RDMA NIC (peermem: ${PEER:-no}, dma-buf capable: $DMABUF)"
+      elif [ -n "$PEER" ]; then
+        check gpudirect-rdma PASS "$PEER loaded"
+      elif [ "$DMABUF" = yes ]; then
+        check gpudirect-rdma PASS "DMA-BUF path available (open kernel module, kernel $(uname -r)); nvidia_peermem not needed"
+      else
+        check gpudirect-rdma FAIL "no nvidia_peermem and no DMA-BUF (proprietary module or old kernel): RDMA must stage KV through host memory"
+      fi
+      echo; echo "@@DONE"
+  volumes:
+  - name: host-sys
+    hostPath: {path: /sys, type: Directory}
+  - name: host-dev
+    hostPath: {path: /dev, type: Directory}

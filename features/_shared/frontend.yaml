@@ -1,0 +1,26 @@
+- name: Frontend
+  type: frontend
+  replicas: 1
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: dynamo-lab
+        dynamo-lab/frontend: __FEATURE_DGD__   # selected by the NodePort Service (nodeport.yaml)
+        kai.scheduler/queue: __KAI_QUEUE__     #@if LAB_SCHEDULER=kai-scheduler
+    spec:
+      #@include placement.yaml
+      containers:
+      - name: main
+        image: __RUNTIME_IMAGE__
+        envFrom:
+        - secretRef:
+            name: hf-token-secret
+        env:
+        - name: DYN_ROUTER_MODE
+          value: __ROUTER_MODE__
+        - name: HF_HOME
+          value: /model-cache
+        volumeMounts:
+        - name: model-cache
+          mountPath: /model-cache
+      #@include pod-volumes.yaml

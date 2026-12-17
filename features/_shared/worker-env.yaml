@@ -1,0 +1,20 @@
+workingDir: /workspace/examples/backends/vllm
+envFrom:
+- secretRef:
+    name: hf-token-secret
+- configMapRef:                          # UCX/NIXL transport settings from the active NIXL profile
+    name: nixl-transport
+    optional: true
+env:
+- name: HF_HOME                          # weights come from (and land on) the persistent model cache
+  value: /model-cache
+- name: HF_MODULES_CACHE
+  value: /tmp/hf_modules
+- name: VLLM_CACHE_ROOT                  # torch.compile graphs, reused by later pods
+  value: /model-cache/compile/vllm
+- name: TRITON_CACHE_DIR
+  value: /model-cache/compile/triton
+- name: FLASHINFER_WORKSPACE_BASE
+  value: /model-cache/compile/flashinfer
+- name: PYTHONHASHSEED                   # stable block hashes across workers (KV routing, prefix caching)
+  value: "0"

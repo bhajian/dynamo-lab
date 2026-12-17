@@ -1,0 +1,7 @@
+# Merge patch for ClusterPolicy/cluster-policy: point the device plugin at the time-slicing config
+# (name empty = no sharing). Rendered by gpu-operator/time-slicing.sh.
+spec:
+  devicePlugin:
+    config:
+      name: "__TS_CONFIG_NAME__"
+      default: "__TS_CONFIG_DEFAULT__"

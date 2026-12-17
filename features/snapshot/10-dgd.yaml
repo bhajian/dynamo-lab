@@ -1,0 +1,56 @@
+# Dynamo Snapshot: 1 frontend + __WORKER_REPLICAS__ aggregated vLLM worker(s) with experimental.checkpoint.
+# The operator creates a SnapshotJob: a capture pod built from the worker template starts the engine (weights in GPU
+# memory, torch.compile + CUDA graphs done), pauses it (KV cache released) and the node agent dumps it with
+# cuda-checkpoint + CRIU into a PodSnapshot on the snapshot-pvc. Worker pods created after that are restored
+# from the PodSnapshot instead of cold-starting (startupPolicy __CHECKPOINT_STARTUP_POLICY__).
+# Anything that changes the worker pod spec (image, args, env, volumes, placement) changes the snapshot
+# compatibility hash and triggers a new capture.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: __FEATURE_DGD__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+  annotations:
+    nvidia.com/enable-grove: "false"     # as every 1.7.1 snapshot example: plain Deployments even if Grove is installed
+spec:
+  backendFramework: vllm
+  components:
+  #@include ../_shared/frontend.yaml
+  - name: worker
+    type: worker                         # checkpoint needs an explicit worker/prefill/decode type
+    replicas: __WORKER_REPLICAS__
+    sharedMemorySize: __WORKER_SHM__
+    experimental:
+      checkpoint:
+        enabled: true
+        startupPolicy: __CHECKPOINT_STARTUP_POLICY__
+        deletionPolicy: __CHECKPOINT_DELETION_POLICY__
+        targetContainerName: main
+    podTemplate:
+      #@include ../_shared/pod-meta.yaml
+      spec:
+        #@include ../_shared/placement.yaml
+        runtimeClassName: nvidia           # NVIDIA container runtime, as in the 1.7.1 snapshot examples
+        containers:
+        - name: main
+          image: __RUNTIME_IMAGE__
+          command: [python3, -m, dynamo.vllm]  # restore requires a direct `python3 -m dynamo.vllm` entrypoint
+          args:
+          - --model
+          - __MODEL_NAME__
+          - --max-model-len
+          - "__MAX_MODEL_LEN__"
+          - --gpu-memory-utilization
+          - "__WORKER_GPU_MEM_UTIL__"
+          - __VLLM_EXTRA_ARGS__ #@split
+          #@include ../_shared/worker-env.yaml
+          #@include ../_shared/worker-resources.yaml
+          - name: criu-work                # CRIU scratch space (all 1.7.1 snapshot examples mount it)
+            mountPath: /var/criu-work
+        #@include ../_shared/pod-volumes.yaml
+        - name: criu-work
+          emptyDir: {}
+---
+#@include ../_shared/nodeport.yaml

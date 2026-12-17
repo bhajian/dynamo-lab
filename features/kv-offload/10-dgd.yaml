@@ -1,0 +1,102 @@
+# KV cache offloading: 1 frontend + WORKER_REPLICAS aggregated vLLM workers with a small GPU KV cache
+# (KV_GPU_CACHE) and a larger host-memory tier (KV_CPU_GIB GiB). Variant: KV_OFFLOAD=native|lmcache|kvbm|none.
+# A prompt whose blocks were evicted from the GPU is reloaded from host memory instead of being recomputed.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: __FEATURE_DGD__
+  labels:
+    app.kubernetes.io/part-of: dynamo-lab
+    dynamo-lab/feature: __FEATURE__
+    dynamo-lab/kv-offload: __KV_OFFLOAD__             # test.sh reads the deployed variant from these labels
+    dynamo-lab/kv-offload-disk: "__KV_OFFLOAD_DISK__"
+spec:
+  backendFramework: vllm
+  components:
+  #@include ../_shared/frontend.yaml
+  - name: worker
+    type: worker
+    replicas: __WORKER_REPLICAS__
+    # /dev/shm size. native: the CPU tier is one mmap region in /dev/shm (pre-faulted at startup), so this must be
+    # >= KV_CPU_GIB plus headroom; vLLM fails with "Insufficient space in /dev/shm" otherwise.
+    sharedMemorySize: __WORKER_SHM__
+    podTemplate:
+      #@include ../_shared/pod-meta.yaml
+      spec:
+        #@include ../_shared/placement.yaml
+        containers:
+        - name: main
+          image: __RUNTIME_IMAGE__
+          command: [python3, -m, dynamo.vllm]
+          args:
+          - --model
+          - __MODEL_NAME__
+          - --max-model-len
+          - "__MAX_MODEL_LEN__"
+          - --gpu-memory-utilization          # with KV_GPU_CACHE set: only the startup free-memory check
+          - "__WORKER_GPU_MEM_UTIL__"
+          #@if KV_GPU_CACHE!=
+          - --kv-cache-memory-bytes           # small GPU KV cache, so long prompts evict each other
+          - "__KV_GPU_CACHE__"
+          #@endif
+          - --block-size
+          - "__KV_BLOCK_SIZE__"
+          - --enable-prefix-caching
+          - --kv-events-config                # GPU (and, with native, CPU-tier) KV events for the KV router
+          - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}'
+          #@if KV_OFFLOAD=native
+          #@if KV_OFFLOAD_DISK
+          # vLLM native offload, CPU tier + disk ("fs") tier. G = GiB (vLLM expands human-readable numbers in JSON).
+          - --kv-transfer-config
+          - '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec","cpu_bytes_to_use":__KV_CPU_GIB__G,"block_size":__KV_OFFLOAD_CHUNK__,"self_describing_kv_events":true,"secondary_tiers":[{"type":"fs","root_dir":"/kvcache","enable_kv_events":true,"locality":"LOCAL"}]}}'
+          #@else
+          # vLLM native offload, CPU tier. G = GiB (vLLM expands human-readable numbers in JSON).
+          - --kv-transfer-config
+          - '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":__KV_CPU_GIB__G,"block_size":__KV_OFFLOAD_CHUNK__,"self_describing_kv_events":true}}'
+          #@endif
+          #@endif
+          #@if KV_OFFLOAD=lmcache
+          # LMCache in-process connector; its CPU backend is configured by the LMCACHE_* env below.
+          - --kv-transfer-config
+          - '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}'
+          #@endif
+          #@if KV_OFFLOAD=kvbm
+          # Dynamo KVBM (needs an image with the kvbm wheel; not in vllm-runtime 1.7.x). Sized by DYN_KVBM_* below.
+          - --kv-transfer-config
+          - '{"kv_connector":"DynamoConnector","kv_role":"kv_both","kv_connector_module_path":"kvbm.vllm_integration.connector"}'
+          #@endif
+          - __VLLM_EXTRA_ARGS__ #@split
+          #@include ../_shared/worker-env.yaml
+          #@if KV_OFFLOAD=lmcache
+          - name: LMCACHE_LOCAL_CPU
+            value: "True"
+          - name: LMCACHE_MAX_LOCAL_CPU_SIZE        # GB of host memory for the LMCache CPU backend
+            value: "__KV_CPU_GIB__"
+          - name: LMCACHE_CHUNK_SIZE
+            value: "__KV_OFFLOAD_CHUNK__"
+          #@endif
+          #@if KV_OFFLOAD=kvbm
+          - name: DYN_KVBM_CPU_CACHE_GB
+            value: "__KV_CPU_GIB__"
+          - name: DYN_KVBM_METRICS                  # kvbm_* metrics on port 6880
+            value: "true"
+          - name: DYN_KVBM_METRICS_PORT
+            value: "6880"
+          #@endif
+          #@include ../_shared/worker-resources.yaml
+          #@if KV_OFFLOAD=native
+          #@if KV_OFFLOAD_DISK
+          - name: kvcache-disk
+            mountPath: /kvcache
+          #@endif
+          #@endif
+        #@include ../_shared/pod-volumes.yaml
+        #@if KV_OFFLOAD=native
+        #@if KV_OFFLOAD_DISK
+        - name: kvcache-disk                        # disk tier: vLLM's fs tier never evicts; past sizeLimit the pod is evicted
+          emptyDir:
+            sizeLimit: __KV_DISK_SIZE__
+        #@endif
+        #@endif
+---
+#@include ../_shared/nodeport.yaml
