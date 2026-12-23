@@ -1,0 +1,7 @@
+# Python packages for notebooks/dynamo_features.ipynb (installed into .venv by ./setup-venv.sh notebook).
+jupyterlab>=4.4
+ipykernel>=6.29
+matplotlib>=3.9
+pandas>=2.2
+requests>=2.32
+pyyaml>=6.0

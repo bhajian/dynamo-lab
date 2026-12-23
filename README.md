@@ -53,6 +53,17 @@ All versions and options are in [config.env](config.env). Override any of them p
 - **Change anything per run:** `SERVE_REPLICAS=2 SERVE_NODE_PORT=31000 SERVE_MAX_MODEL_LEN=131072 ./dynamo/serve.sh`. The variables are documented in [dynamo/models/_defaults.env](dynamo/models/_defaults.env); a profile is a short file in [dynamo/models/](dynamo/models/), and the manifests (PVC, DynamoGraphDeployment, NodePort Service) are one template, [dynamo/manifests/serve.yaml](dynamo/manifests/serve.yaml).
 - **Add a model:** copy a profile in `dynamo/models/`, change `SERVE_NAME`, `SERVE_MODEL`, `SERVE_NODE_PORT` and the vLLM flags.
 
+## Feature notebook
+
+[notebooks/dynamo_features.ipynb](notebooks/dynamo_features.ipynb) tests every feature in `features/` against a baseline and plots the difference: KV-aware routing, disaggregated prefill/decode, KV offload, Model Express, custom kernels, Snapshot, and Grove + KAI. It does the job of `./lab.sh up/test/down` in Python, from the same manifests.
+
+```bash
+./setup-venv.sh notebook                                  # once: .venv with Jupyter
+.venv/bin/jupyter lab notebooks/dynamo_features.ipynb     # or open it in VS Code with the .venv kernel
+```
+
+Two options in the Setup cell are off by default: `stop_served_models` (takes served models offline, because four sections need two free GPUs) and `allow_platform_changes` (Snapshot and Grove upgrade the platform's Helm release). The code behind the cells is in [notebooks/dynamolab/](notebooks/dynamolab/). Sections that cannot run are skipped with the reason.
+
 ## Networking: standard vs Tailscale
 
 `up.sh` asks which mode to use. You can also set it ahead of time, for example `K3S_NETWORK=tailscale TS_AUTHKEY=tskey-auth-... ./up.sh`.

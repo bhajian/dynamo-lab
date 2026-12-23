@@ -5,3 +5,5 @@ dynamo/values.yaml
 .state/
 .cache/
 .venv/
+__pycache__/
+.ipynb_checkpoints/
